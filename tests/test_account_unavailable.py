@@ -13,6 +13,7 @@
 """
 
 import asyncio
+import time
 
 import pytest
 
@@ -110,6 +111,24 @@ def test_unavailable_account_is_skipped_by_router(isolated_db, monkeypatch):
     )
     assert picked is not None
     assert picked["id"] == good, "被封的账号不该再被选中"
+
+
+def test_routing_after_cooldown_expiry_persists_outside_lock(isolated_db, monkeypatch):
+    aid = _make_account()
+    auth_manager.mark_account_unavailable(aid, 14017)
+    code, reason, _ = auth_manager._account_unavailable[aid]
+    auth_manager._account_unavailable[aid] = (code, reason, time.monotonic() - 1)
+
+    # 旧实现会在持锁时再次加锁；在进入持久化前断言，避免回归时挂死测试。
+    persist = auth_manager._persist_unavailable
+
+    def checked_persist():
+        assert not auth_manager._account_unavailable_lock.locked()
+        persist()
+
+    monkeypatch.setattr(auth_manager, "_persist_unavailable", checked_persist)
+    assert auth_manager.pick_account()["id"] == aid
+    assert str(aid) not in db.get_setting(auth_manager._UNAVAILABLE_SETTING_KEY, {})
 
 
 def test_clear_unavailable_on_refresh_success(isolated_db):

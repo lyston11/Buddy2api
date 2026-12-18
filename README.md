@@ -69,7 +69,7 @@ export CB_GATEWAY_WB_AT_REST_KEY='<44 字符 canonical base64>'
 
 ## 安装与启动
 
-需要 **Python 3.12+** 和 **Git**；并先登录你要用的官方客户端（至少 WorkBuddy / CodeBuddy）。
+可选 [Docker Compose](#docker-compose) 或本机 Python。以下本机方式需要 **Python 3.12+** 和 **Git**；并先登录你要用的官方客户端（至少 WorkBuddy / CodeBuddy）。
 
 ```bash
 git clone https://github.com/lyston11/Buddy2api.git
@@ -85,7 +85,24 @@ python3 -m venv .venv                      # Windows: python -m venv .venv
 - 一键脚本：Windows `.\scripts\start.bat`；Linux / macOS `chmod +x scripts/start.sh && ./scripts/start.sh`（优先用名为 `buddy2api` 的 conda 环境，没有才建 `.venv`）。
 - Docker：`powershell -ExecutionPolicy Bypass -File .\scripts\start-docker-win.ps1`。容器里 QClaw / QwenWork 读不了 DPAPI 登录文件，请改用上面的 `python -m buddy2api`。
 
-### 更新
+### Docker Compose
+
+安装 Docker 和 Compose 插件后，在仓库根目录执行。以下命令适用于 macOS / Linux，**只在 `.env` 不存在时生成管理凭证**。已有 `.env` 时，请确认其中设置了强随机值 `CB_GATEWAY_ADMIN_TOKEN`。
+
+```bash
+if [ ! -e .env ]; then
+  (umask 077; printf 'CB_GATEWAY_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" > .env)
+fi
+docker compose up -d --build --wait
+docker compose ps
+```
+
+- 默认仅本机可访问。打开 `http://127.0.0.1:8787`，在「设置 → 管理凭证」填入 `.env` 中的 `CB_GATEWAY_ADMIN_TOKEN`，保存后返回账号页。客户端使用 `http://127.0.0.1:8787/v1` 和单独创建的 API Key，不要用管理凭证。
+- 如端口已占用，在 `.env` 中加入 `CB_GATEWAY_HOST_PORT=8788` 后重新执行启动命令，并同步修改访问地址。容器内仍监听 `8787`。
+- `./data` 挂载到 `/app/data`。默认不挂载宿主机登录目录，不会自动导入本机账号。**从本机版迁移**：先停止两个实例并备份，确认目标库为空，再将原 SQLite 库的一致性备份放到 `data/buddy2api.db`，配套的 `codebuddy_gateway.db.credentials.key` 复制为 `data/buddy2api.db.credentials.key`。若原来使用 `CB_GATEWAY_MASTER_KEY`，请沿用相同的值。不要提交 `.env`、数据库或密钥。
+- 健康检查：`curl -fsS http://127.0.0.1:8787/health`。查看日志：`docker compose logs --tail=100 -f`。停止：`docker compose down`（保留 `./data`）。更新：`git pull --ff-only && docker compose up -d --build --wait`。
+
+### 本机 Python 更新
 
 ```bash
 git pull --ff-only && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m buddy2api
@@ -93,7 +110,7 @@ git pull --ff-only && .venv/bin/pip install -r requirements.txt && .venv/bin/pyt
 
 ### 第一次打开网页之后
 
-本机管理页自动授权，不用粘 Token。
+本机 Python 默认自动授权；Docker 需要先按上面的步骤保存管理凭证。
 
 1. 「账号」页选通道 → 重新检测 → 一键导入（未登录的通道会跳过）；点账号的「测试」能返回一句话就算通。
 2. 「API Keys」页**先选同一个通道**再创建；给 Codex 用就把 Key 类型选 Codex（走 `/v1/responses`）。

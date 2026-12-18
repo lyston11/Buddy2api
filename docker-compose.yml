@@ -3,7 +3,7 @@ services:
     build: .
     container_name: buddy2api
     ports:
-      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:${CB_GATEWAY_HOST_PORT:-8787}:8787"
     volumes:
       # 持久化数据库
       - ./data:/app/data

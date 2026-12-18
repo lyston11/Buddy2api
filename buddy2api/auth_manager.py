@@ -448,11 +448,12 @@ def account_unavailable_reason(aid: int) -> Optional[str]:
         if not entry:
             return None
         code, reason, deadline = entry
-        if deadline <= time.monotonic():
-            _account_unavailable.pop(aid, None)
-            _persist_unavailable()
-            return None
-        return f"{reason}(code={code})"
+        if deadline > time.monotonic():
+            return f"{reason}(code={code})"
+        _account_unavailable.pop(aid, None)
+    # 保存快照会再次获取同一把锁，必须先退出临界区。
+    _persist_unavailable()
+    return None
 
 
 def clear_all_account_unavailable() -> None:

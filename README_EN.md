@@ -69,7 +69,7 @@ When the key is unavailable or decryption fails, the import is skipped as "no cr
 
 ## Install
 
-Requires **Python 3.12+** and **Git**; sign into WorkBuddy / CodeBuddy at least once first (or whichever client you plan to use).
+Use [Docker Compose](#docker-compose) or run Python locally. The local setup below requires **Python 3.12+** and **Git**; sign into WorkBuddy / CodeBuddy at least once first (or whichever client you plan to use).
 
 ```bash
 git clone https://github.com/lyston11/Buddy2api.git
@@ -85,6 +85,23 @@ Then open http://127.0.0.1:8787 → **Accounts** (pick channel → Detect → Im
 - Helper scripts: `scripts/start.bat` (Windows), `chmod +x scripts/start.sh && ./scripts/start.sh` (Linux/macOS), `scripts/start-docker-win.ps1` (Docker; QClaw/QwenWork need native Python because their login files are DPAPI-encrypted).
 
 Update: `git pull --ff-only && .venv/bin/pip install -r requirements.txt && .venv/bin/python -m buddy2api`.
+
+### Docker Compose
+
+With Docker and the Compose plugin installed, run the following from the repository root on macOS or Linux. This creates `.env` only if it is missing. If you already have one, make sure it sets `CB_GATEWAY_ADMIN_TOKEN` to a strong random value.
+
+```bash
+if [ ! -e .env ]; then
+  (umask 077; printf 'CB_GATEWAY_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" > .env)
+fi
+docker compose up -d --build --wait
+docker compose ps
+```
+
+- The default binding is loopback only. Open `http://127.0.0.1:8787`, save the `CB_GATEWAY_ADMIN_TOKEN` from `.env` under **Settings → Admin Token**, and return to Accounts. Clients use `http://127.0.0.1:8787/v1` with a separate API key, not the admin token.
+- If the port is busy, add `CB_GATEWAY_HOST_PORT=8788` to `.env`, run the startup command again, and update the URLs. The container still listens on `8787`.
+- `./data` mounts at `/app/data`. Host login directories are not mounted and accounts are not automatically imported by default. **Migrating from native Python:** stop both instances, back up both databases, and check that the destination is empty. Restore a consistent SQLite backup to `data/buddy2api.db` and copy the matching `codebuddy_gateway.db.credentials.key` to `data/buddy2api.db.credentials.key`. If you used `CB_GATEWAY_MASTER_KEY`, keep the same value. Never commit `.env`, databases, or keys.
+- Health: `curl -fsS http://127.0.0.1:8787/health`. Logs: `docker compose logs --tail=100 -f`. Stop: `docker compose down` (keeps `./data`). Update: `git pull --ff-only && docker compose up -d --build --wait`.
 
 ## FAQ
 

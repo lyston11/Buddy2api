@@ -5,7 +5,10 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY buddy2api/ ./buddy2api/
+COPY web/ ./web/
+COPY scripts/docker-entrypoint.sh ./scripts/docker-entrypoint.sh
+COPY LICENSE ./
 
 RUN useradd --create-home --uid 1000 buddy2api \
     && mkdir -p /app/data \
