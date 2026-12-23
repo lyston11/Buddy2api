@@ -61,7 +61,7 @@ def test_chat_headers_default_to_desktop_app_profile():
 
 
 def test_chat_headers_follow_official_assembly_order():
-    """头序照抄官方客户端的拼装顺序（桌面端主进程 fetch 路径）。"""
+    """头序照抄官方内置 CLI `axiosToFetchAdapter` 的拼装顺序（5.13.2 实测）。"""
     fingerprint.begin_request(None)
     headers = list(fingerprint.chat_headers(ACCOUNT))
     expected_prefix = [
@@ -75,12 +75,17 @@ def test_chat_headers_follow_official_assembly_order():
         "x-request-id",
         "x-agent-intent",
         "x-agent-type",
+        "x-agent-runtime",
+        "x-agent-core",
+        "x-root-request-id",
+        "x-agent-purpose",
         "x-ide-type",
         "x-ide-name",
         "x-ide-version",
         "x-private-data",
         "x-product",
     ]
+    assert headers[: len(expected_prefix)] == expected_prefix
     assert headers[: len(expected_prefix)] == expected_prefix
 
 
@@ -91,7 +96,9 @@ def test_chat_headers_keep_channel_verification_headers():
         assert headers.get(name.lower()), name
     assert headers["x-request-id"] == headers["x-conversation-message-id"]
     assert headers["traceparent"].startswith("00-")
-    assert headers["b3"].count("-") == 3
+    # 没有父 span 时 b3 只有 trace-span-sampled 三段，不带编造的 parentspanid
+    assert headers["b3"].count("-") == 2
+    assert "x-b3-parentspanid" not in headers
 
 
 def test_chat_headers_drop_refresh_token_and_stainless():
@@ -114,14 +121,19 @@ def test_chat_headers_cli_profile_matches_axios_shape():
     assert headers["x-ide-name"] == "CLI"
     assert headers["user-agent"].startswith("CLI/")
     assert "CodeBuddy/" in headers["user-agent"]
-    # 内置 CLI（axios）不发这些东西
-    for absent in ("x-agent-purpose", "acp-connection-id", "x-codebuddy-request",
-                   "x-requested-with", "traceparent", "x-device-id-list",
+    # 内置 CLI 在 5.13.2 也走同一个 axiosToFetchAdapter，所以 agent 元信息头
+    # 两套 profile 都带；而这些属于本地 ACP 通道 / /auth/state 的头仍不带
+    for absent in ("acp-connection-id", "x-codebuddy-request", "x-requested-with",
+                   "traceparent", "x-device-id-list",
                    "x-no-user-id", "x-no-enterprise-id", "x-domain"):
         assert absent not in headers, absent
-    assert headers["accept"] == "application/json, text/plain, */*"
+    for present in ("x-agent-core", "x-agent-runtime", "x-agent-purpose",
+                    "x-root-request-id"):
+        assert headers[present], present
+    assert headers["accept"] == "application/json"
     # 两套 profile 在「chat 该发什么」上一致：axios 恒带这个编码头
     assert headers["accept-encoding"] == fingerprint.ACCEPT_ENCODING
+    _assert_lowercase_names(headers)
     _assert_lowercase_names(headers)
 
 
@@ -199,11 +211,13 @@ def test_identity_headers_match_official_markers():
 
 
 def test_chat_headers_omit_markers_the_real_client_never_sends():
-    """chat 只发内置 CLI `axiosToFetchAdapter` 写的那批头。
+    """chat 只发内置 CLI `axiosToFetchAdapter` 写的那批头（5.13.2 口径）。
 
     这些头在真实客户端里属于别的通道/端点：`acp-connection-id` 是本地 ACP，
     `x-custom-channel-id` / `x-device-id-list` 是 /auth/state 的 AuthStateHeaderProvider，
-    `x-agent-purpose` / `x-codebuddy-request` 是网关/服务侧标记。
+    `x-codebuddy-request` 是网关/服务侧标记。
+    （`x-agent-purpose` / `x-agent-core` / `x-agent-runtime` / `x-root-request-id`
+    是 5.13.2 起同一函数在 chat 上会写的，见 _agent_headers。）
     """
     fingerprint.begin_request(None)
     headers = fingerprint.chat_headers(ACCOUNT)
@@ -211,7 +225,6 @@ def test_chat_headers_omit_markers_the_real_client_never_sends():
         "acp-connection-id",
         "x-custom-channel-id",
         "x-device-id-list",
-        "x-agent-purpose",
         "x-codebuddy-request",
         "x-domain",
         "x-no-user-id",
@@ -219,9 +232,13 @@ def test_chat_headers_omit_markers_the_real_client_never_sends():
         "x-no-department-info",
     ):
         assert absent not in headers, absent
-    # 但真实客户端必带的三样要补齐
+    # 真实客户端必带的要补齐
     assert headers["accept-encoding"] == "gzip, compress, deflate"
     assert headers["x-requested-with"] == "XMLHttpRequest"
+    assert headers["x-agent-core"] == "agent-cli"
+    assert headers["x-agent-runtime"] == "other"
+    assert headers["x-agent-purpose"] == "conversation"
+    assert headers["x-root-request-id"] == headers["x-conversation-request-id"]
 
 
 def test_private_data_value_follows_vendor_default(monkeypatch):
@@ -295,12 +312,21 @@ def test_international_site_resolves_qimei_via_bundled_sdk(monkeypatch, tmp_path
     monkeypatch.setitem(
         fingerprint._QIMEI_CACHE_FILES, "international", str(tmp_path / "missing.json")
     )
+    # 安装位在测试机（Linux）上不存在：给国际站点造一个真实存在的候选目录，
+    # 这样不管 CI 跑在什么系统上都能验证「先试本站点客户端」的顺序。
+    international_dir = tmp_path / "WorkBuddy-AI"
+    international_dir.mkdir()
+    monkeypatch.setitem(
+        fingerprint._CLIENT_INSTALL_CANDIDATES,
+        fingerprint.sites.SITE_INTERNATIONAL,
+        (str(international_dir),),
+    )
 
     # 同步跑一次探测（正常路径是后台线程，这里直接调同一个函数）
     value = fingerprint.detect_qimei_via_sdk("international")
     assert value == "c918e83b51bc0186deabc42c200015e1a111"
     # 先试国际版那款客户端
-    assert calls[0] == fingerprint._MAC_APP_BUNDLES[fingerprint.sites.SITE_INTERNATIONAL]
+    assert calls[0] == str(international_dir)
 
 
 def test_qimei_off_switch_and_env_override(monkeypatch):

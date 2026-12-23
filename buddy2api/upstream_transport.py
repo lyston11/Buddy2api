@@ -36,6 +36,9 @@ import time
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Optional
+import ctypes
+import ctypes.util
+import struct
 
 import httpx
 
@@ -51,18 +54,21 @@ _DISABLED_VALUES = {"off", "none", "false", "0", ""}
 # 两个都要接；ReadTimeout/WriteTimeout 不在此列（那是拿到连接之后的事）。
 CONNECT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout)
 
-# 官方客户端的 TLS 参数（2026-10-27 实测）。
+# 官方客户端的 TLS 参数（2026-12-23 复测）。
 #
 # 发 `/v2/chat/completions` 的是内置 CLI：axios + `https.Agent({keepAlive:true,
 # keepAliveMsecs:2000})`，即 **Node + OpenSSL**、只走 HTTP/1.1，没有 ALPN 扩展。
-# 客户端自带的 Node 运行时是 v22.22.2 / OpenSSL 3.5.5（本机
-# `~/.workbuddy-ai/binaries/node/versions/22.22.2-6/bin/node`），下面这串就是它的
-# `tls.DEFAULT_CIPHERS` 原文；本项目 venv 的 Python 也是 OpenSSL 3.5.5。
+# 客户端自带的 Node 运行时现在落在 WorkBuddy 的 binaries 目录里
+# （Windows 上 `%USERPROFILE%/.workbuddy/binaries/node/versions/22.23.4-6/node.exe`，
+# v22.23.4 / OpenSSL 3.5.9）；下面这串就是它的 `tls.DEFAULT_CIPHERS` 原文。
 #
-# 实测（`src/fingerprint_probe.py`，抓 ClientHello 算 JA3）：只把 cipher 串换成这
-# 串、并让 SSLContext 不发 ALPN，Python 的 JA3 与官方 Node 运行时的 JA3
-# **完全一致**（md5 46648fde641eb8c4155d71526eb5ebae）；不换就是「Python/OpenSSL
-# 默认 + ALPN http/1.1」的另一枚指纹（503dcc056cabbab1f56ca50b2c526c3e）。
+# 实测（抓 ClientHello 算 JA3，带 SNI 的真实握手）：
+#   - 官方 Node v22.23.4：`2ac9eae9a20a38f37e5ef7dc09ad4b8f`
+#     （扩展集：65281, 0, 11, 10, 35, 22, 23, 13, 43, 45, 51 —— 没有 27）；
+#   - 本项目的 Python（OpenSSL 3.5.6+）默认会多带 27（compress_certificate），
+#     且旧基准 `46648fde…` 是「不带 SNI」时才算出来的值，两者都不是真客户端形态。
+# 所以这里除了 cipher 串/no-ALPN 之外，还要把 OpenSSL 3.5+ 的 compress_certificate
+# 扩展关掉，并让自检用带 SNI 的握手去比 `NODE_JA3_MD5`。
 NODE_DEFAULT_CIPHERS = (
     "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:"
     "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:"
@@ -72,12 +78,13 @@ NODE_DEFAULT_CIPHERS = (
     "DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA"
 )
 
-# 官方 Node 运行时的 JA3 指纹（基准线，probe 与测试都对着它比）。
-NODE_JA3_MD5 = "46648fde641eb8c4155d71526eb5ebae"
+# 官方 Node v22.23.4（OpenSSL 3.5.9）在**带 SNI** 的真实握手下的 JA3 指纹，作为
+# 启动自检与探针的基准线。
+NODE_JA3_MD5 = "2ac9eae9a20a38f37e5ef7dc09ad4b8f"
 
 
 class _NoAlpnContext(ssl.SSLContext):
-    """不发 ALPN 的 SSLContext。
+    """对齐官方 Node 运行时的 TLS 上下文：cipher 串、无 ALPN、无 compress_certificate。
 
     httpcore 在建连时一定会调 `ssl_context.set_alpn_protocols(["http/1.1"])`，
     而 Node 的 `https.Agent` 不带 ALPNProtocols —— 握手包里多一个 ALPN 扩展
@@ -89,8 +96,35 @@ class _NoAlpnContext(ssl.SSLContext):
         return None
 
 
+def _disable_cert_compression(context: ssl.SSLContext) -> bool:
+    """让 ClientHello 不带 compress_certificate(27) 扩展（OpenSSL 3.5+ 默认会发）。
+
+    官方客户端的 Node/OpenSSL 3.5.9 不发这个扩展；CPython 的 ssl 模块没有把它
+    暴露成开关，只能通过 libssl 的 `SSL_CTX_set1_cert_comp_preference(ctx, NULL, 0)`
+    关掉。拿 `SSL_CTX*` 靠的是 CPython `_ssl._SSLContext` 的固定布局
+    （PyObject_HEAD 之后紧跟 `SSL_CTX *`）。任何一步失败都返回 False（不抛异常），
+    指纹对不对由启动自检报出来。
+    """
+    try:
+        lib = ctypes.CDLL(ctypes.util.find_library("ssl") or "libssl.so.3")
+        setter = lib.SSL_CTX_set1_cert_comp_preference
+    except (OSError, AttributeError):
+        return False
+    setter.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    setter.restype = ctypes.c_int
+    try:
+        raw = ctypes.c_void_p.from_address(
+            id(context) + 2 * struct.calcsize("P")
+        ).value
+        if not raw:
+            return False
+        return bool(setter(raw, None, 0))
+    except Exception:  # pragma: no cover - 拿不到指针就不关，交给自检
+        return False
+
+
 def build_ssl_context(verify: bool = True) -> ssl.SSLContext:
-    """造一个与官方客户端运行时同指纹的 TLS 上下文（cipher 串 + 无 ALPN）。
+    """造一个与官方客户端运行时同指纹的 TLS 上下文（cipher 串 + 无 ALPN + 无压缩证书扩展）。
 
     `verify=False` 只给离线探针/测试用（对端是本地自签证书）。
     """
@@ -104,6 +138,7 @@ def build_ssl_context(verify: bool = True) -> ssl.SSLContext:
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
     context.set_ciphers(NODE_DEFAULT_CIPHERS)
+    _disable_cert_compression(context)
     return context
 
 
@@ -226,25 +261,29 @@ def direct_transport() -> httpx.AsyncHTTPTransport:
     return httpx.AsyncHTTPTransport(verify=ssl_context())
 
 
-def tls_fingerprint_md5() -> str:
-    """现算当前解释器/OpenSSL 组合下 ClientHello 的 JA3（纯内存，不联网）。
-
-    用 MemoryBIO 逼出握手包，再用 wire_probe 的解析器算 JA3。用途是启动自检：
-    JA3 取决于 **Python 链接的 OpenSSL 版本**（cipher 列表一致、但 ec_point_formats
-    随 OpenSSL 版本变化 —— 实测 3.5.5 → `[3,0,1,2]`，3.6.2 → `[1,0]`），
-    换个解释器启动就会静默变成另一枚指纹。
-    """
+def tls_fingerprint_for(server_hostname: Optional[str]) -> str:
+    """给指定 SNI（None = 不发 SNI）算当前 TLS 上下文会发出的 JA3 md5（纯内存）。"""
     import buddy2api.wire_probe as wire_probe
 
     incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
     context = ssl_context()
-    obj = context.wrap_bio(incoming, outgoing, server_side=False)
+    obj = context.wrap_bio(
+        incoming, outgoing, server_side=False, server_hostname=server_hostname
+    )
     try:
         obj.do_handshake()
     except ssl.SSLWantReadError:
         pass
-    hello = outgoing.read()
-    return wire_probe.ja3(hello)["ja3_md5"]
+    return wire_probe.ja3(outgoing.read())["ja3_md5"]
+
+
+def tls_fingerprint_md5(server_hostname: str = "www.workbuddy.cn") -> str:
+    """现算当前解释器/OpenSSL 组合下真实握手（**带 SNI**）的 JA3 md5（纯内存，不联网）。
+
+    基准 `NODE_JA3_MD5` 是官方 Node 运行时带 SNI 的握手算出来的；不带 SNI 时的
+    JA3（少一个扩展 0）与它不同，不能拿来比。自检、探针、测试都走这一条。
+    """
+    return tls_fingerprint_for(server_hostname)
 
 
 def tls_fingerprint_ok() -> bool:
@@ -265,9 +304,10 @@ def fingerprint_warning() -> Optional[str]:
         return None
     return (
         f"TLS 指纹与官方客户端不一致：当前 {actual}，应为 {NODE_JA3_MD5}。\n"
-        f"      原因是当前解释器的 OpenSSL 版本不是 3.5.5（实际 {ssl.OPENSSL_VERSION}）。\n"
-        f"      ClientHello 的 ec_point_formats 随 OpenSSL 版本变化，换版本就换指纹。\n"
-        f"      用项目自带的 .venv/bin/python 启动即可（它链接 OpenSSL 3.5.5）。"
+        f"      当前解释器链接的是 {ssl.OPENSSL_VERSION}。\n"
+        f"      JA3 取决于 OpenSSL 版本（cipher/ec_point_formats）以及是否关闭了\n"
+        f"      compress_certificate 扩展（3.5+ 默认发，官方 Node 不发）。\n"
+        f"      请用项目自带的 Python 启动，并确认 libssl 的 SSL_CTX_set1_cert_comp_preference 可用。"
     )
 
 

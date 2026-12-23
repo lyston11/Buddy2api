@@ -7,14 +7,15 @@
 
 检查内容（都不联网、不碰真上游，本地自签 TLS 服务端抓自己发出的字节）：
 
-  1. TLS ClientHello 的 JA3 是否与官方客户端运行时（内置 CLI 的 Node v22 /
-     OpenSSL 3.5.5）一致，握手包里是否混进了 ALPN 扩展；
+  1. TLS ClientHello（带 SNI 的真实握手）的 JA3 是否与官方客户端运行时
+     （内置 CLI 的 Node v22.23.4 / OpenSSL 3.5.9）一致，握手包里是否混进了
+     ALPN 扩展或 OpenSSL 3.5+ 默认的 compress_certificate 扩展；
   2. 请求头是不是官方客户端那种形态：头名全小写、`accept-encoding` 是 axios 的
      `gzip, compress, deflate`、没有 python/httpx/axios 自报的 UA、三个会话头齐全。
 
-基准值来自 2026-10-27 的实测，写在 `buddy2api/upstream_transport.py`
-（`NODE_DEFAULT_CIPHERS` / `NODE_JA3_MD5`），推导与残留差异见
-`docs/design/fingerprint.md`。
+基准值来自 2026-12-23 的实测（WorkBuddy 5.13.2 / CLI 2.185.0），写在
+`buddy2api/upstream_transport.py`（`NODE_DEFAULT_CIPHERS` / `NODE_JA3_MD5`），
+推导与残留差异见 `docs/design/fingerprint.md`。
 """
 
 from __future__ import annotations

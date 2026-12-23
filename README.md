@@ -116,7 +116,11 @@ git pull --ff-only && .venv/bin/pip install -r requirements.txt && .venv/bin/pyt
 2. 「API Keys」页**先选同一个通道**再创建；给 Codex 用就把 Key 类型选 Codex（走 `/v1/responses`）。
 3. 客户端里填 Base URL `http://127.0.0.1:8787/v1` + 复制的 Key + 模型 `auto`（也可填具体 id，如 `deepseek-v4.1-flash`、`glm-5.2`）。上游加了新模型时到「模型配置」点「一键读取供应模型」。
 
-要远程访问或管理页打不开时，用管理 Token 启动：
+**只共享模型，不共享管理后台**：例如网关主机是 `192.168.2.100/24`，用 `python -m buddy2api --lan-api 192.168.2.0/24` 启动。其他设备的 Base URL 填 `http://192.168.2.100:8787/v1`，使用单独创建的客户端 API Key。请替换成实际网段和主机 IP，防火墙仅向该网段放行 TCP 8787。HTTP 不加密，只在可信网络使用。
+
+该模式只向指定私有 IPv4 网段开放 `/v1/models`、`/v1/chat/completions`、`/v1/responses`，所有模型请求都要 Key。管理页仍从本机 `http://127.0.0.1:8787` 打开。Docker 使用此模式时需使用 `network_mode: host` 并移除端口映射，确保网关能识别真实来源地址。
+
+要用管理 Token 验证管理请求时，启动示例：
 
 ```bash
 CB_GATEWAY_ADMIN_TOKEN=cb-admin-请换成足够长的随机值 python -m buddy2api   # Windows: $env:CB_GATEWAY_ADMIN_TOKEN="..."
@@ -299,7 +303,7 @@ CB_GATEWAY_ADMIN_TOKEN=cb-admin-请换成足够长的随机值 python -m buddy2a
 2. **必须带 `X-Conversation-ID` / `X-Conversation-Request-ID` / `X-Conversation-Message-ID`**。删掉任意一个、哪怕别的头全在，都会变成 `msg: request illegal`。
 3. **User-Agent 决定落到哪条后端流水线**：`WorkBuddy/<版本> …` 走桌面端会话流水线，`CLI/<版本> CodeBuddy/<版本>` 走 CLI 流水线。
 
-判定之外还有一层「像不像官方客户端」的形态约束，网关按官方安装包里的真实实现逐项对齐（`app.asar` 的 `cli/dist/codebuddy-headless.js` + `main/*.js`，详见 `docs/design/fingerprint.md`）：头名**全小写**、不带 `Origin`/`Referer`、`Accept-Encoding` 恒为 axios 的 `gzip, compress, deflate`、`x-private-data` 用厂商默认的 `false`；chat 只发内置 CLI 在 chat 路径上真正写的那批头（`x-no-*` / `x-domain` / `acp-connection-id` / `x-device-id-list` 属于 `/auth/state` 与本地 ACP 通道，chat 一个都不带）；三个会话 id 都是 **uuid v7**，`X-Request-ID` 与 `X-Conversation-Message-ID` 同值、`X-Conversation-Request-ID` 一轮 prompt 一个；企业账号带 `X-Userinfo`（base64 JSON）。qimei36（设备级 id：国内版读客户端缓存，国际版客户端自己没配 appKey，网关用官方自带的 qimei SDK 现算，值与本机国内版缓存一致）保留在 billing/refresh 一侧使用。TLS 层也一并对齐：cipher 串与官方 Node 运行时（OpenSSL 3.5.5）一致、握手包不带 ALPN，JA3 与官方客户端完全相同；出站客户端共享 keep-alive 连接（相当于官方客户端的 `https.Agent({keepAlive:true})`）。默认身份是**桌面端 WorkBuddy**：UA 自称 `WorkBuddy/<桌面端版本> … CLI/<内置 CLI 版本>`，版本号从本机安装的客户端读取（国际版 `WorkBuddy AI.app`、国内版 `WorkBuddy.app`，两个站点各读各的），读不到才用内置回退值。`CB_GATEWAY_CHANNEL=cli` 可切回「命令行 CodeBuddy」身份。
+判定之外还有一层「像不像官方客户端」的形态约束，网关按官方安装包里的真实实现逐项对齐（`app.asar` 的 `cli/dist/codebuddy-headless.js` + `main/*.js`，详见 `docs/design/fingerprint.md`）：头名**全小写**、不带 `Origin`/`Referer`、`Accept-Encoding` 恒为 axios 的 `gzip, compress, deflate`、`x-private-data` 用厂商默认的 `false`；chat 只发内置 CLI 在 chat 路径上真正写的那批头（`x-no-*` / `x-domain` / `acp-connection-id` / `x-device-id-list` 属于 `/auth/state` 与本地 ACP 通道，chat 一个都不带）；三个会话 id 都是 **uuid v7**，`X-Request-ID` 与 `X-Conversation-Message-ID` 同值、`X-Conversation-Request-ID` 一轮 prompt 一个；企业账号带 `X-Userinfo`（base64 JSON）。qimei36（设备级 id：国内版读客户端缓存，国际版客户端自己没配 appKey，网关用官方自带的 qimei SDK 现算，值与本机国内版缓存一致）保留在 billing/refresh 一侧使用。TLS 层也一并对齐：cipher 串与官方 Node 运行时（v22.23.4 / OpenSSL 3.5.9）一致、握手包不带 ALPN 也不带 OpenSSL 3.5+ 默认的 compress_certificate 扩展，带 SNI 的真实握手下 JA3 与官方客户端完全相同（3.5.6 容器实测 `2ac9eae9…`，启动横幅会自检并打印是否一致）；出站客户端共享 keep-alive 连接（相当于官方客户端的 `https.Agent({keepAlive:true})`）。默认身份是**桌面端 WorkBuddy**：UA 自称 `WorkBuddy/<桌面端版本> … CLI/<内置 CLI 版本>`，版本号从本机安装的客户端读取（macOS 的 `WorkBuddy AI.app` / `WorkBuddy.app`，或 Windows 的 `<安装目录>/versions/<ver>/resources/app.asar.unpacked`，两个站点各读各的），读不到才用内置回退值（当前 5.13.2 / 2.185.0）。`CB_GATEWAY_CHANNEL=cli` 可切回「命令行 CodeBuddy」身份。
 
 会话 id 按「这段对话」派生（首条 system + 第一条 user 的哈希 → 稳定映射到同一个 uuid v7），多轮续聊稳定不变——官方客户端就是一个会话一个 id，每次请求都换新会话是它不会出现的形态；每条消息的 `X-Conversation-Message-ID` / `X-Request-ID` 仍逐次新生成。`CB_GATEWAY_CONVERSATION_ID=random` 可退回每次随机。
 
@@ -438,9 +442,10 @@ QwenWork、QClaw、TraeWork 各用自己那把 Key，不要混用。
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `--host` | `127.0.0.1` | 监听地址，本机用保持这个值 |
+| `--lan-api CIDR` | 关 | 允许指定私有 IPv4 网段调用模型，管理限本机；与 `--host` 互斥 |
 | `--port` | `8787` | 端口 |
-| `--admin-token` | 不设置 | 本机默认自动授权；远程监听必须配置管理凭证 |
-| `--no-admin-auth` | 关 | 显式启用本机自动授权，仍校验请求来源；只允许回环监听 |
+| `--admin-token` | 不设置 | 本机默认自动授权；`--host` 指定非回环地址时必须配置管理凭证 |
+| `--no-admin-auth` | 关 | 显式启用本机自动授权，仍校验请求来源；不可与非回环 `--host` 合用 |
 | `--no-browser` | 关 | 不自动打开浏览器，适合后台服务 |
 
 ## 环境变量
@@ -504,7 +509,7 @@ QwenWork、QClaw、TraeWork 各用自己那把 Key，不要混用。
 - 账号 Token 写入前会加密。Windows 用系统 DPAPI。
 - WorkBuddy AI 桌面端的 `$wbEncrypted` 信封解密后得到的是**明文 Token**，与直接读 auth 文件同等敏感；密钥（`CB_GATEWAY_WB_AT_REST_KEY`）等同于那份 Token 的读权限，别外传。
 - 不要把 `*.db`、登录目录、日志、带 Key 的截图发出去。
-- 不要把服务绑到公网。保持 `127.0.0.1`。
+- 不要把服务暴露到公网。只在本机使用时保持 `127.0.0.1`；局域网共享模型时用 `--lan-api` 限定可信网段。
 
 ## License
 

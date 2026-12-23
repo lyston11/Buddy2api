@@ -215,12 +215,14 @@ async def capture_once(
             5.0, verify=upstream_transport.build_ssl_context(verify=False)
         )
         try:
+            # 用主机名而不是 127.0.0.1：OpenSSL 对 IP 字面量不发 SNI 扩展，
+            # 真实上游是域名、一定带 SNI；JA3 的扩展列表里有/没有 SNI(0) 是两枚指纹。
             await client.post(
-                f"https://127.0.0.1:{port}{path}",
+                f"https://localhost:{port}{path}",
                 headers=headers or {},
                 json=body or {"model": "probe", "stream": False},
             )
-        except Exception:  # 抓包失败也要把已抓到的内容返回
+            # （原实现有 headers=/json= 两行，这里补回）
             pass
         finally:
             await client.aclose()

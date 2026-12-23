@@ -91,14 +91,28 @@ import buddy2api.sites as sites
 from buddy2api.paths import PROJECT_ROOT
 
 # 桌面端 / CLI 版本：优先读本机装的官方客户端，读不到才用这两个回退值。
-# 2026-10-24 的实测值（WorkBuddy AI 5.7.6 + 内置 CLI 2.156.0）。
-DEFAULT_APP_VERSION = "5.7.6"
-DEFAULT_CLI_VERSION = "2.156.0"
+# 2026-12-23 的实测值（WorkBuddy 5.13.2 + 内置 CLI 2.185.0）。
+DEFAULT_APP_VERSION = "5.13.2"
+DEFAULT_CLI_VERSION = "2.185.0"
 
 _GLOBAL_ORIGIN = "https://www.workbuddy.ai"
 
-# 站点 → macOS 客户端安装路径。国内和国际是两个独立 app（版本号也不同），
-# 所以 x-ide-version / UA 必须按账号站点取，否则国内账号会自称一个国际版版本号。
+# 站点 → 官方客户端安装位置（版本号与内置 CLI 都在里面读）。
+# 国内和国际是分开装的；旧版客户端各版本的层级不同（v5.13.2 起是
+# `versions/<ver>/resources/app.asar.unpacked`，之前的版本在
+# `resources/app.asar.unpacked` 下）。每个站点按顺序试，macOS 的 .app 也在其中。
+_CLIENT_INSTALL_CANDIDATES = {
+    sites.SITE_INTERNATIONAL: (
+        "/Applications/WorkBuddy AI.app",
+        "~/.workbuddy-ai",
+    ),
+    sites.SITE_DOMESTIC: (
+        "/Applications/WorkBuddy.app",
+        "~/.workbuddy",
+    ),
+}
+
+# 站点 → macOS 客户端安装路径（保留给已有调用方/测试引用）。
 _MAC_APP_BUNDLES = {
     sites.SITE_INTERNATIONAL: "/Applications/WorkBuddy AI.app",
     sites.SITE_DOMESTIC: "/Applications/WorkBuddy.app",
@@ -155,6 +169,9 @@ _conversation_id: ContextVar[Optional[str]] = ContextVar(
 _conversation_request_id: ContextVar[Optional[str]] = ContextVar(
     "buddy2api_fingerprint_conversation_request", default=None
 )
+_root_request_id: ContextVar[Optional[str]] = ContextVar(
+    "buddy2api_fingerprint_root_request", default=None
+)
 
 
 # ============================================================
@@ -204,10 +221,64 @@ def uuid7_hex() -> str:
 # 版本探测
 # ============================================================
 
+def _version_key(name: str) -> tuple:
+    parts = []
+    for piece in str(name).replace("-", ".").split("."):
+        parts.append((0, int(piece)) if piece.isdigit() else (1, piece))
+    return tuple(parts)
+
+
+def _latest_version_dir(root: str) -> Optional[str]:
+    """Windows 版 WorkBuddy 的版本目录：`<root>/versions/<ver>/`，取最高的一个。"""
+    versions = os.path.join(root, "versions")
+    try:
+        names = [
+            name
+            for name in os.listdir(versions)
+            if not name.startswith(".") and os.path.isdir(os.path.join(versions, name))
+        ]
+    except OSError:
+        return None
+    names.sort(key=_version_key, reverse=True)
+    return os.path.join(versions, names[0]) if names else None
+
+
+def _client_layouts(install: str) -> list[tuple[str, str]]:
+    """把安装位 → [(app_version, cli_version_dir)]，一次调用只 stat 一轮。"""
+    root = os.path.expanduser(install)
+    layouts: list[tuple[str, str]] = []
+    if os.path.isdir(os.path.join(root, "Contents")):
+        # macOS .app
+        version = _bundle_app_version_from_plist(
+            os.path.join(root, "Contents", "Info.plist")
+        )
+        if version:
+            cli_dir = os.path.join(root, "Contents", "Resources", "app.asar.unpacked")
+            layouts.append((version, cli_dir))
+        return layouts
+    # Windows：versions/<ver>/ 下才是 resources/app.asar.unpacked
+    latest = _latest_version_dir(root)
+    if latest:
+        name = os.path.basename(latest)
+        cli_dir = os.path.join(latest, "resources", "app.asar.unpacked")
+        layouts.append((name, cli_dir))
+    # 旧版布局：resources/app.asar.unpacked 直接在安装根下
+    legacy = os.path.join(root, "resources", "app.asar.unpacked")
+    if os.path.isdir(legacy):
+        layouts.append(("", legacy))
+    return layouts
+
+
 @lru_cache(maxsize=8)
 def _bundle_app_version(app_dir: str) -> Optional[str]:
+    """macOS .app 的 CFBundleShortVersionString。"""
+    return _bundle_app_version_from_plist(os.path.join(app_dir, "Contents", "Info.plist"))
+
+
+@lru_cache(maxsize=8)
+def _bundle_app_version_from_plist(plist_path: str) -> Optional[str]:
     try:
-        with open(os.path.join(app_dir, "Contents", "Info.plist"), "rb") as fh:
+        with open(plist_path, "rb") as fh:
             info = plistlib.load(fh)
     except (OSError, plistlib.InvalidFileException):
         return None
@@ -215,24 +286,45 @@ def _bundle_app_version(app_dir: str) -> Optional[str]:
     return value or None
 
 
-@lru_cache(maxsize=8)
-def _bundle_cli_version(app_dir: str) -> Optional[str]:
-    """内置 CLI 的版本：cli/package.json 的 publishConfig.customPackage.version。"""
-    path = os.path.join(
-        app_dir, "Contents", "Resources", "app.asar.unpacked", "cli", "package.json"
-    )
+def _cli_version_from_unpacked_dir(unpacked_dir: str) -> Optional[str]:
+    """从 `.../app.asar.unpacked/cli/package.json` 读内置 CLI 版本。
+
+    新版 CLI（>=2.18x）把版本放在顶层 `version`（`"2.185.0"`），
+    旧版放在 `publishConfig.customPackage.version`；两个都认，顶层优先。
+    """
+    path = os.path.join(unpacked_dir, "cli", "package.json")
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError):
         return None
+    top = str(data.get("version") or "").strip()
+    if top and top != "0.0.0":
+        return top
     custom = (data.get("publishConfig") or {}).get("customPackage") or {}
     value = str(custom.get("version") or "").strip()
     return value or None
 
 
+@lru_cache(maxsize=8)
+def _bundle_cli_version(app_dir: str) -> Optional[str]:
+    """内置 CLI 的版本（兼容 macOS .app 与 Windows versions 布局）。"""
+    for _app_ver, unpacked in _client_layouts(app_dir):
+        value = _cli_version_from_unpacked_dir(unpacked)
+        if value:
+            return value
+    # 兼容旧调用方直接传 app.asar.unpacked 目录的情况
+    return _cli_version_from_unpacked_dir(app_dir)
+
+
 def _bundle_for(domain: Optional[str]) -> Optional[str]:
-    return _MAC_APP_BUNDLES.get(sites.site_group(domain))
+    """按站点返回首个在磁盘上存在的安装位（没有返回原 macOS 路径，保持旧语义）。"""
+    group = sites.site_group(domain)
+    candidates = _CLIENT_INSTALL_CANDIDATES.get(group) or ()
+    for candidate in candidates:
+        if os.path.isdir(os.path.expanduser(candidate)):
+            return candidate
+    return _MAC_APP_BUNDLES.get(group)
 
 
 def app_version(domain: Optional[str] = None) -> str:
@@ -240,11 +332,11 @@ def app_version(domain: Optional[str] = None) -> str:
     override = (os.environ.get("CB_GATEWAY_APP_VERSION") or "").strip()
     if override:
         return override
-    bundle = _bundle_for(domain)
-    if bundle:
-        detected = _bundle_app_version(bundle)
-        if detected:
-            return detected
+    group = sites.site_group(domain)
+    for candidate in _CLIENT_INSTALL_CANDIDATES.get(group) or ():
+        for version, _unpacked in _client_layouts(candidate):
+            if version:
+                return version
     return DEFAULT_APP_VERSION
 
 
@@ -257,9 +349,9 @@ def cli_version(domain: Optional[str] = None) -> str:
     ).strip()
     if override:
         return override
-    bundle = _bundle_for(domain)
-    if bundle:
-        detected = _bundle_cli_version(bundle)
+    group = sites.site_group(domain)
+    for candidate in _CLIENT_INSTALL_CANDIDATES.get(group) or ():
+        detected = _bundle_cli_version(candidate)
         if detected:
             return detected
     return DEFAULT_CLI_VERSION
@@ -320,14 +412,25 @@ def _qimei_from_file(path: str, stamp: float) -> Optional[str]:
     return value or None
 
 
+def _unpacked_dir_containing(app_dir: str, *relative: str) -> Optional[str]:
+    """在安装位里找包含 `relative` 那个文件的 app.asar.unpacked 目录。
+
+    兼容 macOS .app（`Contents/Resources/app.asar.unpacked`）与 Windows 的
+    `versions/<ver>/resources/app.asar.unpacked` / 旧版 `<root>/resources/...`。
+    """
+    for _version, unpacked in _client_layouts(app_dir):
+        if os.path.exists(os.path.join(unpacked, *relative)):
+            return unpacked
+    return None
+
+
 @lru_cache(maxsize=8)
 def _qimei_from_helper(app_dir: str, stamp: float) -> Optional[str]:
     """用官方客户端自带的 qimei SDK 现算一次设备标识（结果按 app_dir 缓存）。"""
-    helper = os.path.join(
-        app_dir, "Contents", "Resources", "app.asar.unpacked", "main", "qimei-helper.js"
-    )
-    if not os.path.exists(helper):
+    unpacked = _unpacked_dir_containing(app_dir, "main", "qimei-helper.js")
+    if not unpacked:
         return None
+    helper = os.path.join(unpacked, "main", "qimei-helper.js")
     app_key = _product_qimei_app_key(app_dir)
     if not app_key:
         return None
@@ -467,28 +570,30 @@ def detect_qimei_via_sdk(group: Optional[str] = None) -> Optional[str]:
     先试本站点那款客户端，它的 product.json 没有 appKey（国际版）再试另一款 ——
     qimei36 是设备级 id，用哪个 appKey 算出来都是同一台机器的那一个。
     """
-    order = [group] + [other for other in _MAC_APP_BUNDLES if other != group]
+    order = [group] + [other for other in _CLIENT_INSTALL_CANDIDATES if other != group]
     for site_group in order:
         if not site_group:
             continue
-        app_dir = _MAC_APP_BUNDLES.get(site_group)
-        if not app_dir:
-            continue
-        try:
-            stamp = os.stat(app_dir).st_mtime
-        except OSError:
-            continue
-        value = _qimei_from_helper(app_dir, stamp)
-        if value:
-            return value
+        for candidate in _CLIENT_INSTALL_CANDIDATES.get(site_group) or ():
+            app_dir = os.path.expanduser(candidate)
+            if not os.path.isdir(app_dir):
+                continue
+            try:
+                stamp = os.stat(app_dir).st_mtime
+            except OSError:
+                continue
+            value = _qimei_from_helper(app_dir, stamp)
+            if value:
+                return value
     return None
 
 
 def _product_qimei_app_key(app_dir: str) -> Optional[str]:
     """从客户端 product.json 读 qimei SDK 的 appKey（国际版没有，由调用方回退）。"""
-    path = os.path.join(
-        app_dir, "Contents", "Resources", "app.asar.unpacked", "cli", "product.json"
-    )
+    unpacked = _unpacked_dir_containing(app_dir, "cli", "product.json")
+    if not unpacked:
+        return None
+    path = os.path.join(unpacked, "cli", "product.json")
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -503,17 +608,35 @@ def _product_qimei_app_key(app_dir: str) -> Optional[str]:
 
 
 def _bundled_node() -> Optional[str]:
-    """找官方客户端自带的 node 运行时（官方 helper 就是用它跑的）。"""
-    candidates = [
-        "~/.workbuddy-ai/binaries/node/current/bin/node",
-        "~/.workbuddy/binaries/node/current/bin/node",
-        "~/.workbuddy-ai/binaries/node/versions/22.22.2-6/bin/node",
-        "~/.workbuddy/binaries/node/versions/22.22.2-3/bin/node",
+    """找官方客户端自带的 node 运行时（官方 helper 就是用它跑的）。
+
+    Windows 版在 `%USERPROFILE%/.workbuddy/binaries/node/versions/<ver>/node.exe`；
+    macOS/Linux 版在 `.../versions/<ver>/bin/node`。版本目录取最新的。
+    """
+    roots = [
+        "~/.workbuddy-ai/binaries/node",
+        "~/.workbuddy/binaries/node",
     ]
-    for candidate in candidates:
-        path = os.path.expanduser(candidate)
-        if os.path.exists(path):
-            return path
+    for root in roots:
+        base = os.path.expanduser(root)
+        for rel in ("current/bin/node", "current/node.exe"):
+            path = os.path.join(base, rel)
+            if os.path.exists(path):
+                return path
+        best = None
+        versions_dir = os.path.join(base, "versions")
+        try:
+            names = sorted(os.listdir(versions_dir), key=_version_key, reverse=True)
+        except OSError:
+            continue
+        for name in names:
+            for rel in ("bin/node", "node.exe"):
+                path = os.path.join(versions_dir, name, rel)
+                if os.path.exists(path):
+                    best = path
+                    break
+            if best:
+                return best
     # 没有打包运行时就用系统 node（版本差异不影响 SDK 行为）
     return shutil.which("node")
 
@@ -624,8 +747,11 @@ def begin_request(key: Optional[str] = None) -> None:
     """
     reset_channel()
     _conversation_id.set(_conversation_id_for(key))
-    _conversation_request_id.set(uuid7_hex())
-
+    request_id = uuid7_hex()
+    _conversation_request_id.set(request_id)
+    # 5.13.2 起官方 CLI 还发 x-root-request-id：新会话第一轮时它就等于本轮的
+    # conversation-request-id（之后跨轮保持第一轮那个值）；网关不跨轮记忆，按本轮值发。
+    _root_request_id.set(request_id)
 
 def current_conversation_id() -> str:
     value = _conversation_id.get()
@@ -715,15 +841,17 @@ def _device_headers(account: dict) -> dict:
 
 
 def _trace_headers() -> dict:
-    """桌面端主进程的追踪头：traceparent + B3（多个变体同时发）。"""
+    """桌面端主进程的追踪头：traceparent + B3（多个变体同时发）。
+
+    官方实现里 `x-b3-parentspanid` 只在有父 span 时才出现；网关没有上游父 span，
+    所以只发 `b3` 的三段式（trace-span-sampled），不再硬塞一个编出来的父 span。
+    """
     trace = _trace_id()
     span = _span_id()
-    parent = _span_id()
     return {
         "traceparent": f"00-{trace}-{span}-01",
-        "b3": f"{trace}-{span}-1-{parent}",
+        "b3": f"{trace}-{span}-1",
         "x-b3-traceid": trace,
-        "x-b3-parentspanid": parent,
         "x-b3-spanid": span,
         "x-b3-sampled": "1",
         "x-trace-id": trace,
@@ -764,6 +892,34 @@ def common_headers(account: dict, channel: Optional[str] = None) -> dict:
     return headers
 
 
+def current_root_request_id() -> str:
+    """`x-root-request-id`：5.13.2 起官方 CLI 在 chat 上发的「根请求 id」。
+
+    新会话第一轮时它就等于本轮 `x-conversation-request-id`；网关不跨轮记忆，
+    按本轮值发（与官方在单轮 prompt 里的取值一致）。
+    """
+    value = _root_request_id.get()
+    return value or current_conversation_request_id()
+
+
+def _agent_headers() -> dict:
+    """5.13.2 内置 CLI 的 `axiosToFetchAdapter` 在 chat 上写入的 agent 元信息头。
+
+    这段代码对桌面端与 CLI 两条流水线是同一份（同一个 bundle 的同一个函数），
+    所以两套 profile 都要带：
+    - `x-agent-core: agent-cli`（无条件写入）
+    - `x-agent-runtime`：没有 session meta / 环境变量时官方解析为 `other`
+    - `x-agent-purpose`：主会话为 `conversation`（`resolveAgentPurposeHeader`）
+    - `x-root-request-id`：`session.meta.rootRequestId`（首轮即本轮请求 id）
+    """
+    return {
+        "x-agent-runtime": "other",
+        "x-agent-core": "agent-cli",
+        "x-root-request-id": current_root_request_id(),
+        "x-agent-purpose": "conversation",
+    }
+
+
 def chat_headers(account: dict, channel: Optional[str] = None) -> dict:
     """Chat 请求头：会话/身份/IDE/产品/追踪，按官方客户端的插入顺序。
 
@@ -781,8 +937,9 @@ def chat_headers(account: dict, channel: Optional[str] = None) -> dict:
         # 这套就是内置 CLI 的真实形态（chat 本来就由它发），头集合与下面的 app
         # profile 一致：不带 acp-connection-id / x-device-id-list / x-no-* / x-domain。
         headers: dict = {
-            # axios 的默认 accept（桌面端那条 fetch 路径只写 application/json）
-            "accept": "application/json, text/plain, */*",
+            # 内置 CLI 在 5.13.2 里走 OpenAI SDK 的 prepared 路径，SDK 默认带
+            # Accept: application/json
+            "accept": "application/json",
             "content-type": "application/json",
             "accept-encoding": ACCEPT_ENCODING,
         }
@@ -794,6 +951,11 @@ def chat_headers(account: dict, channel: Optional[str] = None) -> dict:
                 "x-request-id": message_id,
                 "x-agent-intent": "craft",
                 "x-agent-type": "main",
+            }
+        )
+        headers.update(_agent_headers())
+        headers.update(
+            {
                 "x-ide-type": "CLI",
                 "x-ide-name": "CLI",
                 "x-ide-version": cli_version(domain),
@@ -807,11 +969,11 @@ def chat_headers(account: dict, channel: Optional[str] = None) -> dict:
         return headers
 
     # 头集合以官方内置 CLI 的 chat 路径为准（app.asar 里
-    # cli/dist/codebuddy-headless.js 的 `axiosToFetchAdapter`）：
+    # cli/dist/codebuddy-lite-wb.mjs 的 `axiosToFetchAdapter`）：
     # 它只把下面这批写进 chat 请求，**不发** acp-connection-id / x-custom-channel-id /
-    # x-device-id-list / x-agent-purpose / x-codebuddy-request / x-no-* / x-domain ——
+    # x-device-id-list / x-codebuddy-request / x-no-* / x-domain ——
     # 那些分别属于本地 ACP 通道、/auth/state 首调、以及「该字段缺席」的语义标记。
-    # 以前网关把它们一起塞进 chat，等于每个请求都自报「我不是官方客户端」。
+    # 5.13.2 起同一函数还写入 _agent_headers() 那四个头（见该函数说明）。
     headers = {
         "accept": "application/json",
         "content-type": "application/json",
@@ -823,15 +985,19 @@ def chat_headers(account: dict, channel: Optional[str] = None) -> dict:
         "x-request-id": message_id,
         "x-agent-intent": "craft",
         "x-agent-type": "main",
-        "x-ide-type": "WorkBuddy",
-        "x-ide-name": "WorkBuddy",
-        "x-ide-version": app_version(domain),
-        # 官方 `getCustomHeaders()` 的取值是 `enableModelOptimization ? "false" : "true"`，
-        # 该设置未配置时默认 enabled → 真实客户端发的是 **"false"**。网关此前写死 "true"，
-        # 与厂商默认值相反，是个一眼可查的偏差。
-        "x-private-data": private_data_value(),
-        "x-product": "SaaS",
     }
+    headers.update(_agent_headers())
+    headers.update(
+        {
+            "x-ide-type": "WorkBuddy",
+            "x-ide-name": "WorkBuddy",
+            "x-ide-version": app_version(domain),
+            # 官方 `getCustomHeaders()` 的取值是 `enableModelOptimization ? "false" : "true"`，
+            # 该设置未配置时默认 enabled → 真实客户端发的是 **"false"**。
+            "x-private-data": private_data_value(),
+            "x-product": "SaaS",
+        }
+    )
     headers.update(_chat_identity_headers(account))
     headers.update(_authorization(account))
     headers["user-agent"] = user_agent(domain, current)

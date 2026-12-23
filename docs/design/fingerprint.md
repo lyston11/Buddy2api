@@ -184,3 +184,74 @@ JA3 的 cipher 列表由 `NODE_DEFAULT_CIPHERS` 决定，但 **`ec_point_formats
 或只保留真实客户端的头集合，**上游都回 200** —— 说明这些差异目前不是硬性拦截条件，
 但它们正是「账号级风控」（11140/11141/11142）会据以判定的信号，所以按真实客户端的
 实际形态收敛，而不是等被拦了再改。
+
+## 2026-12-23：按 WorkBuddy 5.13.2 / 内置 CLI 2.185.0 重新对齐
+
+本机安装的官方客户端更新到 **5.13.2（构建 2026-12-16，`D:\app\WorkBuddy\versions\5.13.2`）**、
+内置 CLI 为 **2.185.0**。把新版的 `resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs`
+的 `axiosToFetchAdapter` / `buildConversationHeaders` 与新版自带的 Node 运行时逐个对照后，
+发现三处漂移并已修正：
+
+### 1) 版本号全部过期（最显眼）
+
+| 字段 | 修复前 | 修复后（= 当前官方客户端） |
+| --- | --- | --- |
+| `user-agent` | `WorkBuddy/5.7.6 … CLI/2.156.0` | `WorkBuddy/5.13.2 … CLI/2.185.0` |
+| `x-ide-version` | `5.7.6` | `5.13.2` |
+
+原因两层：`_MAC_APP_BUNDLES` 只认 macOS `/Applications/*.app`，Windows 上的
+`<安装目录>/versions/<ver>/resources/app.asar.unpacked` 读不到，于是落到写死的
+`DEFAULT_APP_VERSION/DEFAULT_CLI_VERSION`（本来就已过期）；新版 CLI 的 `package.json`
+把版本挪到了顶层 `version`（`"2.185.0"`），旧代码只读 `publishConfig.customPackage.version`，
+即便能读到安装目录也拿不到。现在：
+
+- `DEFAULT_APP_VERSION = "5.13.2"`、`DEFAULT_CLI_VERSION = "2.185.0"`；
+- 新增 `_CLIENT_INSTALL_CANDIDATES`（国内/国际分开），支持 macOS `.app`、Windows
+  `versions/<ver>/`（取最高版本）与旧版 `<root>/resources/app.asar.unpacked` 三种布局；
+- `_cli_version_from_unpacked_dir()` 顶层 `version` 优先、旧字段兜底；
+- qimei SDK helper 的定位也改走同一套布局解析（Windows 客户端里同样能现算 qimei36）。
+
+### 2) chat 头集合：5.13.2 又多了 4 个头
+
+新版 `axiosToFetchAdapter` 在主流程里无条件写入：
+
+```
+x-agent-runtime: other            （没有 session meta/环境变量时的取值）
+x-agent-core: agent-cli
+x-root-request-id: <uuid7 hex>    （session.meta.rootRequestId，首轮 == x-conversation-request-id）
+x-agent-purpose: conversation     （resolveAgentPurposeHeader(主会话 purpose)）
+```
+
+网关此前一个都不发。现在 `chat_headers` 的 app 与 cli 两套 profile 都补上（`_agent_headers()`），
+并在 `begin_request` 里为本轮生成 `x-root-request-id`（当前不跨轮记忆，按本轮值发，
+与官方单轮 prompt 内的取值一致）。
+
+### 3) 追踪头：`b3` 不再硬塞 parent span
+
+官方仅在存在父 span 时才写 `x-b3-parentspanid`、`b3` 才带第 4 段；网关没有上游父 span，
+之前恒定发 `trace-span-1-parent` 反而多出一个真实请求里罕见的字段。现在 `b3` 是
+三段式 `trace-span-sampled`，不再发 `x-b3-parentspanid`；`traceparent` 与
+`x-b3-traceid` / `x-b3-spanid` / `x-b3-sampled` / `x-trace-id` 保持不变。
+
+### 4) TLS：JA3 基准本身以前就是错的（带 SNI 才是真实握手）
+
+把新版自带的 Windows Node 运行时（`%USERPROFILE%/.workbuddy/binaries/node/versions/22.23.4-6/node.exe`，
+**v22.23.4 / OpenSSL 3.5.9**）对本地抓包服务端做一次真实 TLS 握手（带 SNI），得到
+`JA3 md5 = 2ac9eae9a20a38f37e5ef7dc09ad4b8f`。旧基准 `46648fde…` 其实是**不带 SNI**
+（扩展里没有 0）的握手算出来的；真实上游是域名，连接必然带 SNI，所以旧基准从来不是
+线上形态。
+
+另外 OpenSSL **3.5.6+** 默认比官方 Node 3.5.9 多带一个 `compress_certificate` 扩展（27）：
+容器（Debian trixie，Python 3.12 + OpenSSL 3.5.6）发出的带 SNI 握手因此是 `d2291f15…`，
+启动横幅此前一直在打告警。现在：
+
+- `NODE_JA3_MD5 = "2ac9eae9a20a38f37e5ef7dc09ad4b8f"`（带 SNI 的真实握手）；
+- `_disable_cert_compression()` 用 `libssl` 的 `SSL_CTX_set1_cert_comp_preference(ctx, NULL, 0)`
+  关掉 27（CPython 没暴露这个开关）；
+- `tls_fingerprint_md5()` 默认带 SNI 算 JA3，`wire_probe.capture_once()` 改用
+  `https://localhost:<port>`（对 `127.0.0.1` 这种 IP 字面量 OpenSSL 不发 SNI，会算成另一枚）；
+- 3.5.6 容器里实测：带 SNI `2ac9eae9…`（= 基准，告警消失），无 SNI `46648fde…`。
+
+非 3.5.x 的解释器（发行版自带的 OpenSSL 3.0.x / 3.6.x）曲线与扩展集本来就不同，
+那两项抓包断言会 `skip`；权威判据仍是 `upstream_transport.tls_fingerprint_ok()`
+的启动自检。生产部署（容器 3.5.6）实测通过。
