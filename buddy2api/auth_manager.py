@@ -911,7 +911,7 @@ def _safe_auth_file_meta(path: Path, existing_uids: set[str]) -> dict:
     meta.update({
         "valid": True,
         "reason": "ok",
-        "account_name": account.get("nickname", "") or path.stem,
+        "account_name": _plain_text_field(account.get("nickname")) or path.stem,
         "uid": uid,
         "uid_masked": _mask_value(uid),
         "domain": auth.get("domain", DEFAULT_DOMAIN),
@@ -1083,6 +1083,20 @@ def _plain_auth_token(value) -> Optional[str]:
         return None
 
 
+def _plain_text_field(value) -> str:
+    """auth 文件里的普通文本字段（nickname / phoneNumber 等）→ 明文字符串。
+
+    新版桌面端把 nickname、phoneNumber 也包成了 `$wbEncrypted` 信封（与
+    accessToken 同一个密钥）。能解就返回明文；原本是字符串原样返回；
+    解不开（密钥缺失、信封损坏）返回空串 —— **绝不能把信封 dict 透传下去**：
+    sqlite 绑不了 dict（导入会直接抛 InterfaceError），前端也会把它渲染成
+    `[object Object]`。
+    """
+    if isinstance(value, str):
+        return value
+    return _plain_auth_token(value) or ""
+
+
 def parse_auth_file(path: Path) -> Optional[dict]:
     """解析 auth 文件，返回结构化凭据。"""
     try:
@@ -1113,11 +1127,13 @@ def parse_auth_file(path: Path) -> Optional[dict]:
     if not isinstance(session_state, str):
         session_state = ""
 
+    nickname = _plain_text_field(account.get("nickname"))
+    phone = _plain_text_field(account.get("phoneNumber"))
     return {
-        "name": account.get("nickname", "") or path.stem,
+        "name": nickname or path.stem,
         "uid": account.get("uid", ""),
-        "nickname": account.get("nickname", ""),
-        "phone": account.get("phoneNumber", ""),
+        "nickname": nickname,
+        "phone": phone,
         "account_type": account.get("type", "personal"),
         "access_token": access,
         "refresh_token": refresh or "",

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -20,10 +21,12 @@ def local_mode(monkeypatch):
     monkeypatch.setattr(server.db, "get_all_settings", lambda: {"timeout": 300})
 
 
-def request(path="/admin/settings", *, peer="127.0.0.1", base="http://127.0.0.1:8787", headers=None):
+def request(path="/admin/settings", *, peer="127.0.0.1", base="http://127.0.0.1:8787", headers=None, body=None):
     async def run():
         transport = httpx.ASGITransport(app=server.app, client=(peer, 12345))
         async with httpx.AsyncClient(transport=transport, base_url=base) as client:
+            if body is not None:
+                return await client.post(path, headers=headers, json=body)
             return await client.get(path, headers=headers)
     return asyncio.run(run())
 
@@ -78,6 +81,84 @@ def test_client_api_key_is_still_required(local_mode, monkeypatch):
     assert request("/v1/models").status_code == 401
     # Browser-based API clients keep using API keys and the configured CORS policy.
     assert request("/v1/models", headers={"Origin": "http://localhost:3000", "Sec-Fetch-Site": "cross-site"}).status_code == 401
+
+
+@pytest.fixture
+def lan_mode(local_mode, monkeypatch):
+    monkeypatch.setattr(server, "LAN_API_NETWORK", server._lan_network("192.168.2.0/24"))
+    return {"peer": "192.168.2.25", "base": "http://192.168.2.100:8787"}
+
+
+def test_settings_lan_address_uses_matching_interface_and_listening_port(lan_mode, monkeypatch):
+    sock = MagicMock()
+    sock.return_value.__enter__.return_value.getsockname.return_value = ("192.168.2.100", 40000)
+    monkeypatch.setattr(server, "socket", MagicMock(socket=sock))
+    settings = request(base="http://127.0.0.1:9000").json()
+    assert settings["lan_api"] == {"cidr": "192.168.2.0/24", "base_url": "http://192.168.2.100:9000/v1"}
+    sock.return_value.__enter__.return_value.connect.assert_called_once_with(("192.168.2.1", 9))
+
+
+def test_settings_no_incorrect_lan_url_on_wrong_or_missing_route(lan_mode, monkeypatch):
+    sock = MagicMock()
+    monkeypatch.setattr(server, "socket", MagicMock(socket=sock))
+    route = sock.return_value.__enter__.return_value
+    route.getsockname.return_value = ("172.17.0.1", 40000)
+    assert request().json()["lan_api"]["base_url"] is None
+    route.connect.side_effect = OSError("no route")
+    assert request().json()["lan_api"]["base_url"] is None
+    monkeypatch.setattr(server, "LAN_API_NETWORK", None)
+    assert "lan_api" not in request().json()
+
+
+def test_lan_models_require_client_key_even_if_anonymous_access_enabled(lan_mode, monkeypatch):
+    monkeypatch.setattr(server, "ALLOW_UNAUTHENTICATED_API", True)
+    assert request("/v1/models", **lan_mode).status_code == 503
+    server.db.add_api_key("sk-cb-lan-test", "LAN")
+    assert request("/v1/models", **lan_mode).status_code == 401
+    assert request("/v1/models", headers={"Authorization": "Bearer invalid"}, **lan_mode).status_code == 401
+    headers = {"X-Api-Key": "sk-cb-lan-test"}
+    assert request("/v1/models", headers=headers, **lan_mode).json()["object"] == "list"
+    assert request("/v1/models", headers=headers).status_code == 200
+    assert request("/admin/settings").status_code == 200
+    assert request("/health").status_code == 200
+
+
+@pytest.mark.parametrize("path,body,dispatch", [
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hello"}]}, "chat_after_bind"),
+    ("/v1/responses", {"input": "hello"}, "responses_after_bind"),
+])
+def test_lan_model_requests_reach_router_with_key(lan_mode, monkeypatch, path, body, dispatch):
+    server.db.add_api_key("sk-cb-lan-test", "LAN")
+    monkeypatch.setattr(server.router, "ensure_usable", AsyncMock(return_value=None))
+    upstream = AsyncMock(return_value=("json", {"id": "ok"}))
+    monkeypatch.setattr(server.router, dispatch, upstream)
+    assert request(path, body=body, **lan_mode).status_code == 401
+    headers = {"Authorization": "Bearer sk-cb-lan-test"}
+    assert request(path, body=body, headers=headers, **lan_mode).json() == {"id": "ok"}
+    upstream.assert_awaited_once()
+
+
+@pytest.mark.parametrize("path", ["/", "/admin/settings", "/health", "/docs", "/openapi.json"])
+def test_lan_only_shares_model_routes(lan_mode, monkeypatch, path):
+    headers = {"Host": "127.0.0.1:8787", "X-Forwarded-For": "127.0.0.1", "Authorization": "Bearer unused"}
+    assert request(path, headers=headers, **lan_mode).status_code == 403
+    monkeypatch.setattr(server, "LOCAL_MODE", False)  # Explicit admin token must not open LAN management.
+    assert request(path, headers=headers, **lan_mode).status_code == 403
+
+
+@pytest.mark.parametrize("peer", ["192.168.3.25", "10.0.0.1", "203.0.113.1", "unknown"])
+def test_lan_denies_other_networks_and_ignores_forwarded_headers(lan_mode, peer):
+    server.db.add_api_key("sk-cb-lan-test", "LAN")
+    headers = {"X-Forwarded-For": lan_mode["peer"], "X-Api-Key": "sk-cb-lan-test"}
+    assert request("/v1/models", peer=peer, headers=headers).status_code == 403
+
+
+@pytest.mark.parametrize("network", ["0.0.0.0/0", "192.168.0.0/15", "127.0.0.0/8", "::/0"])
+def test_lan_flag_rejects_non_private_subnets(monkeypatch, network):
+    monkeypatch.setattr(sys, "argv", ["buddy2api", "--lan-api", network])
+    with pytest.raises(SystemExit) as exc:
+        server.main()
+    assert exc.value.code == 2
 
 
 def test_database_lock_releases_after_close(tmp_path, monkeypatch):

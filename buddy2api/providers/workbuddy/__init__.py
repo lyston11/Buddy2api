@@ -10,6 +10,13 @@ import buddy2api.proxy as proxy
 from buddy2api.providers.protocol import ChannelId
 
 
+def _canonical_model_id(model: str) -> str:
+    # WorkBuddy 展示为 DeepSeek-V4.1-Flash；用真实 ID 查目录，避免别名绕过手动隐藏。
+    if model.lower() == proxy.DEEPSEEK_V41_FLASH_ID:
+        return proxy.DEEPSEEK_V41_FLASH_ID
+    return model
+
+
 class WorkBuddyProvider:
     id: ChannelId = "workbuddy"
     display_name = "WorkBuddy / CodeBuddy"
@@ -27,12 +34,12 @@ class WorkBuddyProvider:
 
     def accepts_model(self, inner: str) -> bool:
         ids = {str(item.get("id")) for item in self.list_models() if isinstance(item, dict)}
-        return inner in ids or inner in self.alias_map()
+        return _canonical_model_id(inner) in ids or inner in self.alias_map()
 
     def translate_model(self, model: str) -> str:
         import buddy2api.aliases as aliases
 
-        return aliases.resolve(self.id, model)
+        return _canonical_model_id(aliases.resolve(self.id, model))
 
     def pick_account(self, exclude_ids: set[int] | None = None) -> Optional[dict]:
         return auth_manager.pick_account(exclude_ids, provider=self.id)

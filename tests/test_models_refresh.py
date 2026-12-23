@@ -63,6 +63,34 @@ def test_all_channels_publish_capacity_defaults_without_persisting_guesses(isola
         assert catalog.stored_catalog(item["channel"]) == [{"id": "unknown"}]
 
 
+def test_workbuddy_deepseek_v41_flash_without_catalog_refresh(isolated_db, all_channels, monkeypatch):
+    import buddy2api.catalog as catalog
+
+    mid = "deepseek-v4.1-flash"
+    public = {item["id"]: item for item in server.collect_v1_models()}
+    for model_id in (mid, f"workbuddy/{mid}"):
+        item = public[model_id]
+        assert item["channel"] == "workbuddy"
+        assert item["context_window"] == 1_000_000
+        assert item["max_output_tokens"] == 128_000
+        assert item["reasoning"]["supportedEfforts"] == ["low", "high", "max"]
+
+    async def chat(payload, info):
+        assert payload["model"] == mid
+        return ("json", {"model": mid})
+
+    provider = providers.get_provider("workbuddy")
+    monkeypatch.setattr(provider, "chat_completions", chat)
+    for requested in (mid, f"workbuddy/{mid}", "DeepSeek-v4.1-flash", "workbuddy/DeepSeek-V4.1-Flash"):
+        payload = {"model": requested, "messages": []}
+        bound = router.bind(payload, None)
+        result = asyncio.run(router.chat_after_bind(bound, payload, None))
+        assert result[1]["model"] == requested
+
+    catalog.remove_model("workbuddy", mid)
+    assert not provider.accepts_model("DeepSeek-v4.1-flash")
+
+
 def test_workbuddy_reasoning_survives_supplier_catalog_and_public_listing(isolated_db, all_channels):
     import buddy2api.catalog as catalog
     from buddy2api.providers.workbuddy.models import parse_supplier_models

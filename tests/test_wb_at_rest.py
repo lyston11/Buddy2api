@@ -174,3 +174,83 @@ def test_parse_auth_file_skips_when_key_unavailable(tmp_path, monkeypatch):
     path.write_text(json.dumps(document), encoding="utf-8")
 
     assert auth_manager.parse_auth_file(path) is None
+
+
+def test_parse_auth_file_decrypts_encrypted_nickname_and_phone(tmp_path, monkeypatch):
+    """nickname / phoneNumber 也是 $wbEncrypted 信封（2026-12 实测）：必须解成明文。
+
+    回归：parse_auth_file 之前只解 token，nickname 直接取 account.get(...)，
+    拿到的还是信封 dict。导入时 sqlite 绑不了 dict 直接 InterfaceError，
+    面板上账号名则显示成 [object Object]。
+    """
+    import buddy2api.auth_manager as auth_manager
+
+    monkeypatch.setenv(wb_at_rest.SECRET_KEY_VAR, SECRET)
+    wb_at_rest.reset_cache()
+
+    document = {
+        "account": {
+            "uid": "u-3",
+            "nickname": _seal("190****9272"),
+            "phoneNumber": _seal("190****9272"),
+            "type": "personal",
+        },
+        "auth": {
+            "accessToken": _seal("ACCESS-PLAIN"),
+            "refreshToken": _seal("REFRESH-PLAIN"),
+            "expiresAt": 123,
+            "domain": "www.workbuddy.cn",
+        },
+    }
+    path = tmp_path / "workbuddy-desktop.info"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    parsed = auth_manager.parse_auth_file(path)
+
+    assert parsed is not None
+    assert parsed["nickname"] == "190****9272"
+    assert parsed["name"] == "190****9272"
+    assert parsed["phone"] == "190****9272"
+    assert isinstance(parsed["nickname"], str)
+
+
+def test_meta_account_name_decrypts_encrypted_nickname(tmp_path, monkeypatch):
+    """发现面板的 account_name 同样要解密，不能把信封 dict 丢给前端。"""
+    import buddy2api.auth_manager as auth_manager
+
+    monkeypatch.setenv(wb_at_rest.SECRET_KEY_VAR, SECRET)
+    wb_at_rest.reset_cache()
+
+    document = {
+        "account": {"uid": "u-4", "nickname": _seal("190****9272")},
+        "auth": {"accessToken": _seal("ACCESS-PLAIN"), "domain": "www.workbuddy.cn"},
+    }
+    path = tmp_path / "workbuddy-desktop.info"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    meta = auth_manager._safe_auth_file_meta(path, set())
+
+    assert meta["account_name"] == "190****9272"
+    assert isinstance(meta["account_name"], str)
+
+
+def test_parse_auth_file_never_leaks_envelope_dict_for_text_fields(tmp_path, monkeypatch):
+    """密钥取不到时 nickname/phone 退化成空串，不能把信封 dict 透传到 DB 层。"""
+    import buddy2api.auth_manager as auth_manager
+
+    monkeypatch.setattr(wb_at_rest, "_read_key_from_running_client", lambda: None)
+    wb_at_rest.reset_cache()
+
+    document = {
+        "account": {"uid": "u-5", "nickname": _seal("someone"), "phoneNumber": _seal("138")},
+        "auth": {"accessToken": "plain-at", "refreshToken": "plain-rt"},
+    }
+    path = tmp_path / "workbuddy-desktop.info"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    parsed = auth_manager.parse_auth_file(path)
+
+    assert parsed is not None  # token 本身是明文，照常可导入
+    assert parsed["nickname"] == ""
+    assert parsed["phone"] == ""
+    assert parsed["name"] == path.stem  # 退化成文件名

@@ -20,6 +20,9 @@ services:
       - CB_AUTH_DIR=/auth
       - CB_CONTAINER_AUTH_DIR=/auth
       - CB_DOCKER=1
+      # WorkBuddy 桌面端 $wbEncrypted 信封的 atRestSecretKey（AES-256-GCM）。
+      # 容器里没有 node，也连不到客户端 CDP，只能走显式配置；不设就导不进来。
+      - CB_GATEWAY_WB_AT_REST_KEY=${CB_GATEWAY_WB_AT_REST_KEY:-}
       # Official QClaw/QwenWork login files are Windows DPAPI; import them on
       # the host. SQLite tokens use the sidecar key file (or MASTER_KEY) so
       # Linux can use already-imported accounts. WorkBuddy still mounts /auth.

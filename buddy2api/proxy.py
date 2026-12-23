@@ -384,6 +384,8 @@ _BACKEND_ROLE_ALIASES = {
     "developer": "system",
 }
 
+DEEPSEEK_V41_FLASH_ID = "deepseek-v4.1-flash"
+
 DEFAULT_MODELS = [
     {"id": "glm-5.2", "name": "GLM-5.2"},
     {"id": "glm-5.1", "name": "GLM-5.1"},
@@ -393,6 +395,18 @@ DEFAULT_MODELS = [
     {"id": "kimi-k2.5", "name": "Kimi K2.5"},
     {"id": "deepseek-v4-pro", "name": "DeepSeek V4 Pro"},
     {"id": "deepseek-v4-flash", "name": "DeepSeek V4 Flash"},
+    {
+        "id": DEEPSEEK_V41_FLASH_ID,
+        "name": "DeepSeek-V4.1-Flash",
+        "context_window": 1_000_000,
+        "max_output_tokens": 128_000,
+        "supportsReasoning": True,
+        "reasoning": {
+            "supportedEfforts": ["low", "high", "max"],
+            "defaultEffort": "high",
+            "canDisableThinking": True,
+        },
+    },
     {"id": "minimax-m3-pay", "name": "MiniMax M3"},
     {"id": "hy3-preview-agent", "name": "HY3 Preview Agent"},
     {"id": "auto", "name": "Auto (auto routing)"},

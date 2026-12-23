@@ -131,6 +131,8 @@ VENDOR_ASSETS = {"vue.global.prod.js": "https://cdn.jsdelivr.net/npm/vue@3.4.21/
 ADMIN_TOKEN: str = ""
 ALLOW_NO_ADMIN_AUTH = False
 LOCAL_MODE = False
+LAN_API_NETWORK: ipaddress.IPv4Network | None = None
+_LAN_API_PATHS = {"/v1/models", "/v1/chat/completions", "/v1/responses"}
 ALLOW_UNAUTHENTICATED_API = _env_flag("CB_GATEWAY_ALLOW_UNAUTHENTICATED_API", False)
 # 默认 64 MiB：多图请求（base64 内联）很容易超过 10 MiB
 MAX_BODY_BYTES = max(1024, _env_int("CB_GATEWAY_MAX_BODY_BYTES", 64 * 1024 * 1024))
@@ -158,8 +160,21 @@ def _atomic_write(path: Path, content: str | bytes, mode: int = 0o600):
             pass
 
 
+def _lan_access_allowed(request: Request, network: ipaddress.IPv4Network) -> bool:
+    # Uvicorn 禁用 proxy_headers，只信任 TCP 对端，不读取转发头。
+    if not request.client:
+        return False
+    try:
+        peer = ipaddress.ip_address(request.client.host)
+    except ValueError:
+        return False
+    return peer.is_loopback or (peer in network and request.scope["path"] in _LAN_API_PATHS)
+
+
 @app.middleware("http")
 async def _request_context(request: Request, call_next):
+    if LAN_API_NETWORK is not None and not _lan_access_allowed(request, LAN_API_NETWORK):
+        return JSONResponse({"detail": "Only model APIs are available to the configured LAN"}, status_code=403)
     management = request.url.path == "/" or request.url.path == "/admin" or request.url.path.startswith("/admin/")
     if LOCAL_MODE and management and not _trusted_local_request(request):
         return JSONResponse({"detail": "Local access requires a loopback host and same-origin request"}, status_code=403)
@@ -214,7 +229,7 @@ def _check_client_auth(
     """Validate a client API key and atomically reserve its daily quota."""
     keys = db.list_api_keys()
     if not keys:
-        if ALLOW_UNAUTHENTICATED_API:
+        if ALLOW_UNAUTHENTICATED_API and LAN_API_NETWORK is None:
             return None
         raise HTTPException(
             status_code=503,
@@ -1256,10 +1271,30 @@ async def admin_logs_search(
 
 # --- Settings ---
 
+def _lan_base_url(network: ipaddress.IPv4Network, port: int) -> str | None:
+    # 仅向系统查询到该网段的路由，不发送数据包。多网卡时避免展示 VPN 或 Docker 地址。
+    target = network[1] if network.num_addresses > 1 else network[0]
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((str(target), 9))
+            address = ipaddress.IPv4Address(sock.getsockname()[0])
+    except OSError:
+        return None
+    if address not in network:
+        return None
+    return f"http://{address}:{port}/v1"
+
+
 @app.get("/admin/settings")
-async def admin_get_settings(authorization: str | None = Header(default=None)):
+async def admin_get_settings(request: Request, authorization: str | None = Header(default=None)):
     _check_admin(authorization)
-    return db.get_all_settings()
+    settings = db.get_all_settings()
+    if LAN_API_NETWORK is not None:
+        settings["lan_api"] = {
+            "cidr": str(LAN_API_NETWORK),
+            "base_url": _lan_base_url(LAN_API_NETWORK, request.scope["server"][1]),
+        }
+    return settings
 
 
 @app.put("/admin/settings")
@@ -1639,14 +1674,25 @@ def _serve_without_uvicorn_runner(server, listener) -> None:
             loop.close()
 
 
+def _lan_network(value: str) -> ipaddress.IPv4Network:
+    network = ipaddress.IPv4Network(value)
+    private_ranges = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    if not any(network.subnet_of(ipaddress.IPv4Network(block)) for block in private_ranges):
+        raise argparse.ArgumentTypeError("--lan-api requires a private IPv4 subnet, e.g. 192.168.1.0/24")
+    return network
+
+
 def main():
-    global ADMIN_TOKEN, ALLOW_NO_ADMIN_AUTH, LOCAL_MODE
+    global ADMIN_TOKEN, ALLOW_NO_ADMIN_AUTH, LOCAL_MODE, LAN_API_NETWORK
 
     ap = argparse.ArgumentParser(description="Buddy 2 API")
-    ap.add_argument("--host", default="127.0.0.1")
+    listen = ap.add_mutually_exclusive_group()
+    listen.add_argument("--host", default="127.0.0.1")
+    listen.add_argument("--lan-api", type=_lan_network, metavar="CIDR",
+                        help="Allow API-key protected model requests from a private IPv4 subnet; keep management local.")
     ap.add_argument("--port", type=int, default=8787)
     ap.add_argument("--admin-token", default=os.environ.get("CB_GATEWAY_ADMIN_TOKEN", ""),
-                    help="Explicit management token; required for non-loopback listeners.")
+                    help="Explicit management token; required for a non-loopback --host.")
     ap.add_argument("--no-browser", action="store_true", help="Do not open the local management page")
     ap.add_argument("--no-admin-auth", action="store_true",
                     help="Use automatic local management access with request-origin validation.")
@@ -1669,8 +1715,11 @@ def main():
     ALLOW_NO_ADMIN_AUTH = False
     ADMIN_TOKEN = "" if LOCAL_MODE else args.admin_token
 
-    host = "127.0.0.1" if args.host == "localhost" else args.host
-    url_host = f"[{host}]" if ":" in host else host
+    # --lan-api 只扩展模型接口；浏览器和重复启动检查仍走回环地址。
+    LAN_API_NETWORK = args.lan_api
+    local_address = "127.0.0.1" if args.host == "localhost" else args.host
+    host = "0.0.0.0" if LAN_API_NETWORK is not None else local_address
+    url_host = f"[{local_address}]" if ":" in local_address else local_address
     url = f"http://{url_host}:{args.port}"
     listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
     if os.name == "nt":
@@ -1716,7 +1765,9 @@ def main():
     sys.stderr.write(f"\n")
     sys.stderr.write(f"  Buddy 2 API v{VERSION}\n")
     sys.stderr.write(f"  ========================\n")
-    sys.stderr.write(f"  监听: http://{args.host}:{args.port}\n")
+    sys.stderr.write(f"  监听: http://{host}:{args.port}\n")
+    if LAN_API_NETWORK is not None:
+        sys.stderr.write(f"  局域网: {LAN_API_NETWORK} 仅限模型接口（需 API Key）；本机管理: {url}\n")
     sys.stderr.write(f"  账号: {len(accounts)} 个 ({sum(1 for a in accounts if a['status']=='active')} active)\n")
     sys.stderr.write(f"  通道: {', '.join(providers.enabled_provider_ids())}\n")
     sys.stderr.write(
